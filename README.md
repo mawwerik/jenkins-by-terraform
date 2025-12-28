@@ -29,14 +29,15 @@ This Terraform configuration creates a fully configured Jenkins server with:
 ├── jenkins_up.sh                    # Deploy infrastructure script
 ├── jenkins_down.sh                  # Destroy infrastructure script
 ├── Dockerfile.jenkins               # Custom Jenkins server image
-├── Dockerfile.jenkins-agent         # Custom Jenkins agent image
+├── Dockerfile.jenkins-agent         # Custom agent image (Terraform, kubectl, Docker)
 ├── jenkins-config/
 │   ├── plugins.txt                  # List of plugins to install
 │   ├── casc.yaml                    # Jenkins Configuration as Code
-│   └── install-plugins.sh           # Plugin installer script (optional)
-├── .gitignore                       # Git ignore rules
-└── jenkins-cluster-config           # Kind cluster kubeconfig (auto-generated)
+│   └── install-plugins.sh           # Manual plugin installer (optional)
+└── .gitignore                       # Git ignore rules
 ```
+
+**Note**: Auto-generated files (`.terraform/`, `*.tfstate*`, `jenkins-cluster-config`) are excluded via `.gitignore`.
 
 ## Installation
 
@@ -138,12 +139,14 @@ All configurable in `variables.tf`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `jenkins_image_tag` | Jenkins server version | `lts-jdk21` |
-| `terraform_version` | Terraform version in agent | `1.14.0` |
-| `api_server_address` | Kind API server address | `192.168.0.176` |
-| `api_server_port` | Kind API server port | `58351` |
+| `jenkins_image_tag` | Jenkins server version | `2.543` |
 | `jenkins_http_port` | Jenkins HTTP port | `8080` |
 | `jenkins_agent_port` | Jenkins agent port | `50000` |
+| `terraform_version` | Terraform version in agent | `1.14.3` |
+| `api_server_address` | Kind API server address | `192.168.0.176` |
+| `api_server_port` | Kind API server port | `58350` |
+| `kind_nodeport` | Kind NodePort for services | `30000` |
+| `docker_host` | Docker socket path | `unix:///var/run/docker.sock` |
 
 ### Customization
 
@@ -205,6 +208,45 @@ Then apply:
 terraform apply -auto-approve
 docker restart jenkins-server
 ```
+
+## Important Files
+
+### casc.yaml
+Jenkins Configuration as Code file that defines:
+- Security realm and admin user credentials
+- Kubernetes cloud configuration with dynamic agent provisioning
+- Pod templates for jenkins-agent with resource limits
+- Demo job: `terraform-version-check` (automatically created)
+- System settings (URL, admin email)
+
+**Location**: `jenkins-config/casc.yaml` (bind-mounted to container)
+
+**Dynamic Configuration**: Uses environment variables for flexibility:
+- `${K8S_SERVER_URL}` - Kubernetes API endpoint
+- `${JENKINS_URL}` - Jenkins server URL
+- `${K8S_SERVICE_ACCOUNT_TOKEN}` - ServiceAccount token
+- `${JENKINS_ADMIN_PASSWORD}` - Admin password (default: admin123)
+
+### Dockerfile.jenkins-agent
+Builds custom Jenkins agent image with pre-installed tools:
+- **Base**: `jenkins/inbound-agent:latest`
+- **Tools**: git, curl, wget, zip, unzip, apt-transport-https, ca-certificates
+- **Docker CLI**: Full Docker client for container operations
+- **kubectl**: Kubernetes CLI for cluster management
+- **Terraform**: Configurable version via `TERRAFORM_VERSION` build arg (installed with tfswitch)
+- **Python 3**: With pip package manager
+
+**Build Arguments**:
+- `TERRAFORM_VERSION`: Specifies which Terraform version to install (default: 1.14.3)
+
+### plugins.txt
+List of Jenkins plugins installed during image build:
+- Core plugins: workflow-aggregator, git, credentials-binding
+- Kubernetes plugin for dynamic agent provisioning
+- Configuration as Code plugin
+- Job DSL plugin for programmatic job creation
+- Docker workflow for Docker pipeline support
+- And more (see file for complete list)
 
 ## Kubernetes Integration
 
@@ -366,33 +408,81 @@ docker network rm jenkins
 
 ## Network Architecture
 
+The infrastructure uses two Docker networks for connectivity:
+
+**1. jenkins network** - General Docker connectivity
+   - Connects Jenkins server container
+   - Shared with other potential services
+   - Created/reused automatically by Terraform
+
+**2. kind network** - Kubernetes cluster connectivity
+   - Automatically created by Kind
+   - Connects Jenkins to the Kind cluster
+   - Enables API server communication
+
+**Important**: The Jenkins container is connected to **BOTH networks** to enable:
+- Access to Kind cluster API (via kind network)
+- Kubernetes pod scheduling and management
+- Service discovery and networking
+
 ```
 ┌─────────────────────────────────────────────────────┐
 │  Docker Host (192.168.0.176)                        │
-│                                                     │
+│                                                      │
 │  ┌────────────────────┐    ┌──────────────────────┐ │
 │  │ Jenkins Server     │◄──►│ Kind Cluster         │ │
-│  │ :8080, :50000      │    │ API: :58351          │ │
-│  │ jenkins-server     │    │ NodePort: :30000     │ │
+│  │ Port 8080 (HTTP)   │    │ API: :58350          │ │
+│  │ Port 50000 (Agent) │    │ NodePort: :30000     │ │
+│  │ jenkins-server     │    │ ├─ control-plane     │ │
+│  │                    │    │ └─ worker            │ │
 │  └────────────────────┘    └──────────────────────┘ │
-│           │                          │              │
-│           └──────────┬───────────────┘              │
-│                      │                              │
-│              ┌───────▼────────┐                     │
-│              │ Docker Network │                     │
-│              │ "jenkins"      │                     │
-│              │ "kind"         │                     │
-│              └────────────────┘                     │
+│      │         │                     │               │
+│      │         └─────────────────────┘               │
+│      │            (kind network)                     │
+│      │                                               │
+│      └──────────┬──────────                          │
+│                 │                                    │
+│         ┌───────▼────────┐                           │
+│         │ Docker Network │                           │
+│         │ "jenkins"      │                           │
+│         │ "kind"         │                           │
+│         └────────────────┘                           │
 └─────────────────────────────────────────────────────┘
 ```
 
+### NodePort Usage
+- **Port 30000**: Exposed via Kind control-plane for Kubernetes services
+- Configurable via `kind_nodeport` variable
+- Used for exposing services running in the Kind cluster
+
 ## Tips
 
-- Use `tfswitch` for easy Terraform version switching
-- Agent images are cached in Kind cluster
-- CSRF protection is enabled by default
-- ServiceAccount has cluster-admin permissions
-- Jenkins data persists in Docker volume
+- **Terraform Version Management**: Use `tfswitch` for easy Terraform version switching
+- **Agent Image Caching**: Jenkins agent images are loaded into Kind cluster and cached for faster pod startup
+- **Security**: CSRF protection is enabled by default, admin password changeable via environment variable
+- **Permissions**: ServiceAccount has cluster-admin permissions for full Kubernetes access
+- **Data Persistence**: Jenkins data persists in Docker volume (`jenkins_data`) - survives container restarts
+- **Configuration Updates**: 
+  - For `casc.yaml` changes only: `docker restart jenkins-server` (no rebuild needed)
+  - For plugin changes: Rebuild Jenkins image with `terraform apply`
+  - For agent tool changes: Rebuild agent image with `terraform apply`
+- **Cleanup**: Always use `./jenkins_down.sh` to avoid Kind provider crashes during destroy
+- **Kubernetes Access**: Use the auto-generated kubeconfig to interact with the cluster:
+  ```bash
+  export KUBECONFIG=$(pwd)/jenkins-cluster-config
+  kubectl get nodes
+  kubectl get pods -n jenkins
+  ```
+
+## Demo Job
+
+The configuration automatically creates a demo job called **terraform-version-check** that:
+- Runs on the `jenkins-agent` label (Kubernetes pod)
+- Verifies the installed Terraform version
+- Checks kubectl and Docker CLI availability
+- Confirms successful execution in Kubernetes
+
+Access it at: Jenkins Dashboard → terraform-version-check → Build Now
 
 ## License
 
