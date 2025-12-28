@@ -1,0 +1,90 @@
+jenkins:
+  systemMessage: "Jenkins configured automatically by Jenkins Configuration as Code plugin"
+  
+  numExecutors: 0
+  mode: NORMAL
+  
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+       - id: "admin"
+         password: "${JENKINS_ADMIN_PASSWORD:-admin123}"
+  
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+
+  crumbIssuer:
+    standard: {}
+
+  clouds:
+    - kubernetes:
+        name: "kubernetes-kind"
+        serverUrl: "${K8S_SERVER_URL}"
+        skipTlsVerify: true
+        namespace: "jenkins"
+        webSocket: true
+        connectTimeout: 5
+        readTimeout: 15
+        containerCapStr: "10"
+        maxRequestsPerHostStr: "32"
+        retentionTimeout: 5
+        credentialsId: "k8s-service-account"
+        templates:
+          - name: "jenkins-agent"
+            label: "jenkins-agent"
+            nodeUsageMode: NORMAL
+            containers:
+              - name: "jnlp"
+                image: "jenkins-agent-custom:latest"
+                alwaysPullImage: false
+                workingDir: "/home/jenkins/agent"
+                ttyEnabled: true
+                resourceRequestCpu: "500m"
+                resourceRequestMemory: "512Mi"
+                resourceLimitCpu: "1000m"
+                resourceLimitMemory: "1Gi"
+
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - string:
+              scope: GLOBAL
+              id: "k8s-service-account"
+              secret: "${K8S_SERVICE_ACCOUNT_TOKEN}"
+              description: "Kubernetes ServiceAccount Token"
+
+unclassified:
+  location:
+    url: "${JENKINS_URL}"
+    adminAddress: "jenkins@example.com"
+
+jobs:
+  - script: |
+      pipelineJob('terraform-version-check') {
+        description('Demo job to verify Terraform version in Kubernetes agent')
+        definition {
+          cps {
+            script('''
+              pipeline {
+                agent {
+                  label 'jenkins-agent'
+                }
+                stages {
+                  stage('Check Terraform Version') {
+                    steps {
+                      sh 'terraform version'
+                      sh 'kubectl version --client'
+                      sh 'docker --version'
+                      sh 'echo "Job executed successfully in Kubernetes pod!"'
+                    }
+                  }
+                }
+              }
+            ''')
+            sandbox()
+          }
+        }
+      }
